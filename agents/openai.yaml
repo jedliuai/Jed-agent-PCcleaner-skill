@@ -1,0 +1,4 @@
+interface:
+  display_name: "Jed Agent PCcleaner"
+  short_description: "Review big files on a web page, then clean safely"
+  default_prompt: "Use $jed-agent-pccleaner-skill to find what fills my drives and give me a page where I can choose what to delete, archive or keep."

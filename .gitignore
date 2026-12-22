@@ -1,0 +1,11 @@
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak
+__pycache__/
+# Scans and reports contain private paths and previews
+scan*.json
+plan*.json
+report*/
+selection*.txt
