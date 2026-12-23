@@ -70,3 +70,9 @@ Run the tests with `python -m unittest discover tests`.
 [jedliuai.com](https://jedliuai.com/) · [ryjedliu@gmail.com](mailto:ryjedliu@gmail.com)
 
 MIT License
+
+---
+
+<!-- jedliuai-footer -->
+Maintained by **[Jed Liu](https://jedliuai.com/)** (杰德Jed) — rebuilding work, life and creativity with AI.<br />
+[All open-source projects](https://jedliuai.com/open-source/) · [GitHub](https://github.com/jedliuai) · [YouTube](https://www.youtube.com/@jedliuai)
