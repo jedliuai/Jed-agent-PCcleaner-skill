@@ -23,6 +23,10 @@ Cleaning tools handle caches. What fills a drive is usually the things no tool d
 
 Archived items are copied to another drive, compared by hash, and removed from the old place only if every file matches.
 
+## When C: keeps filling up
+
+Sometimes Windows never frees a deleted file. It stays in the hidden folder `C:\$Extend\$Deleted`, takes up space, and no normal scan shows it. On one PC, 35 of them held 14 GB. The skill can list these files, show where recent ones came from, and free them after you agree.
+
 ## Install
 
 Needs Windows and Python 3.9 or later. No packages. [ffmpeg](https://ffmpeg.org/) is optional and adds previews.
@@ -51,6 +55,7 @@ Find what fills my C: and D: drives and give me a page where I can choose what t
 - An item that changed after the page was made is skipped.
 - Drive roots, the Windows folder, credential folders and whole profile folders are refused.
 - Links are never followed. Cloud-only files are not downloaded.
+- Looking for deleted files that were never freed needs administrator rights. It only lists them until you agree, and never touches one that a program may still be using.
 - The page works offline and cannot delete anything. It contains your real paths and previews, so do not share it.
 
 The agent's explanations can be wrong. Read them, and keep the staged files until you have used your PC for a while. Staged files still take up space until you purge them.
@@ -61,6 +66,7 @@ The agent's explanations can be wrong. Read them, and keep the staged files unti
 
 ```powershell
 python scripts/pccleaner.py scan C: D: --out scan.json
+python scripts/pccleaner.py unfreed C:    # in an administrator terminal
 ```
 
 Run the tests with `python -m unittest discover tests`.

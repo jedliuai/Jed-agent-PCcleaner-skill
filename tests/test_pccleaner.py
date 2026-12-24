@@ -1,4 +1,4 @@
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import ctypes, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from argparse import Namespace as NS
 from contextlib import redirect_stdout
 from io import StringIO
@@ -130,7 +130,8 @@ class Flow(unittest.TestCase):
     def test_protected(self):
         home = os.path.expanduser('~')
         for p in ('D:\\', 'C:\\Users', home, home + '\\Downloads', home + '\\.ssh\\id', 'C:\\Program Files',
-                  'C:\\windows\\Temp', 'C:\\$Recycle.Bin\\x', 'C:\\pagefile.sys', '\\\\nas\\share\\x', str(pc.HERE.parent)):
+                  'C:\\windows\\Temp', 'C:\\$Recycle.Bin\\x', 'C:\\$Extend\\$Deleted\\x', 'C:\\pagefile.sys',
+                  '\\\\nas\\share\\x', str(pc.HERE.parent)):
             self.assertTrue(pc.blocked(p), p)
 
     def test_long_paths(self):
@@ -149,6 +150,110 @@ class Flow(unittest.TestCase):
         self.assertFalse(self.run_('scan', roots=[str(self.src)], out=str(self.t / 'scan.json'),
                                    min_file_mb=0, min_dir_mb=0, top=3))
         self.assertEqual(json.loads((self.t / 'scan.json').read_text(encoding='utf-8'))['dirs'][0]['n'], 4)
+
+
+class Unfreed(unittest.TestCase):
+    """A normal folder stands in for the hidden one, which needs an administrator."""
+    def setUp(self):
+        self.t = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(lambda: shutil.rmtree(self.t, onerror=lambda f, p, _: (os.chmod(p, 0o666), f(p))))
+        self.space = iter(range(0, 1 << 50, 1 << 40))        # free space grows each time it is read
+        for name, fake in (('unfreed_dir', lambda d: pc.ext(self.t)), ('free', lambda d: next(self.space)),
+                           ('hidden_names', lambda k, d: (os.listdir(self.t), {})),
+                           ('origins', lambda k, d, rows, folders: None)):
+            self.addCleanup(setattr, pc, name, getattr(pc, name))
+            setattr(pc, name, fake)
+
+    def leftover(self, data, number=None):
+        p = self.t / 'new'
+        p.write_bytes(data.ljust(300000, b'.'))
+        q = self.t / f'{number or os.stat(p).st_ino:016X}0A1B2C3D'
+        p.rename(q)
+        return q
+
+    def run_(self, confirm=''):
+        out = StringIO()
+        with redirect_stdout(out):
+            bad = pc.cmd_unfreed(NS(drive=pc.drive_of(self.t), min_mb=0, confirm=confirm))
+        self.out = out.getvalue()
+        return bad
+
+    def code(self):
+        self.assertFalse(self.run_())
+        return re.search(r'--confirm (\w{10})', self.out)[1]
+
+    def test_lists_then_frees_only_with_the_code(self):
+        a, b = self.leftover(b'PACK'), self.leftover(b'....ftypmp42')
+        os.chmod(a, 0o444)
+        (self.t / 'other.txt').write_text('not a leftover')
+        code = self.code()
+        self.assertIn('git data', self.out)
+        self.assertIn('video', self.out)
+        with self.assertRaises(SystemExit):
+            self.run_('0' * 10)
+        self.assertTrue(a.exists() and b.exists())
+        self.assertFalse(self.run_(code))
+        self.assertEqual(os.listdir(self.t), ['other.txt'])
+
+    def test_unreadable_file_is_reported(self):
+        a = self.leftover(b'1')
+        subprocess.run(['icacls', str(a), '/deny', f"{os.environ['USERNAME']}:(R)"], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ['icacls', str(a), '/reset'], capture_output=True)
+        self.assertFalse(self.run_())
+        self.assertIn('1 more could not be opened', self.out)
+
+    def test_new_leftover_needs_a_new_yes(self):
+        a = self.leftover(b'1')
+        code = self.code()
+        b = self.leftover(b'2')
+        with self.assertRaises(SystemExit):
+            self.run_(code)
+        self.assertTrue(a.exists() and b.exists())
+
+    def test_file_with_another_name_is_kept(self):
+        a = self.leftover(b'1')
+        os.link(a, self.t / 'still wanted')
+        self.assertFalse(self.run_())
+        self.assertNotIn('--confirm', self.out)
+
+    def test_wrong_number_is_refused(self):
+        wanted = self.t / 'wanted'
+        wanted.write_bytes(b'x' * 300000)
+        fake = self.leftover(b'1', os.stat(wanted).st_ino)
+        self.assertTrue(self.run_(self.code()))
+        self.assertIn('does not match', self.out)
+        self.assertTrue(wanted.exists() and fake.exists())
+
+    def test_last_check_before_freeing(self):
+        a, k, drive = self.leftover(b'1'), pc.k32(), pc.drive_of(self.t)
+        x = pc.find_unfreed(k, drive, 0)[0][0]
+        os.link(a, self.t / 'still wanted')
+        self.assertIn('changed', pc.release(k, drive, x))
+        self.assertTrue(a.exists())
+
+    def test_stops_when_space_does_not_come_back(self):
+        a, b = self.leftover(b'1'), self.leftover(b'2')
+        code = self.code()
+        pc.free = lambda d: 0
+        self.assertTrue(self.run_(code))
+        self.assertIn('stopped after one file', self.out)
+        self.assertEqual(a.exists() + b.exists(), 1)
+
+    def test_file_in_use_is_busy(self):
+        """A real deleted file that a program (this one) still holds open."""
+        p, k = self.t / 'open', pc.k32()
+        p.write_bytes(b'x' * 300000)
+        number = os.stat(p).st_ino
+        h = k.CreateFileW(str(p), 0x80000000, 7, None, 3, 0, None)
+        self.addCleanup(k.CloseHandle, h)
+        os.unlink(p)
+        s = pc.state(k, h)
+        self.assertEqual((s.links, s.pending), (0, 1))
+        (self.t / f'{number:016X}0A1B2C3D').write_bytes(b'')  # so that the listing shows its number
+        self.assertFalse(self.run_())
+        self.assertIn('busy', self.out)
+        self.assertNotIn('--confirm', self.out)
+        self.assertGreaterEqual(pc.state(k, h).disk, 300000)
 
 
 if __name__ == '__main__':

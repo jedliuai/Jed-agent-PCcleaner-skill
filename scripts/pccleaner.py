@@ -2,10 +2,12 @@
 """Find big files, let a person judge them on a local web page, then act on the choices.
 
 scan -> build -> (person chooses) -> check -> stage -> restore | purge, and archive.
+unfreed finds deleted files that still take up space.
 Windows, Python 3.9+, standard library only. ffmpeg is optional (thumbnails).
 """
-import argparse, base64, hashlib, json, os, re, shutil, stat, subprocess, sys, threading, time
+import argparse, base64, ctypes, hashlib, json, os, re, shutil, stat, struct, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
 from pathlib import Path
 
 LINK = 0x400                # reparse point: junction, symlink, mounted cloud folder
@@ -76,7 +78,7 @@ def blocked(path):
     if norm(p) == norm(drive_of(p) + '\\'):
         return 'drive root'
     parts = [x.lower() for x in Path(p).parts]
-    for bad in ('$recycle.bin', 'system volume information', '.ssh', '.gnupg'):
+    for bad in ('$recycle.bin', '$extend', 'system volume information', '.ssh', '.gnupg'):
         if bad in parts:
             return 'system or credential folder'
     if parts[-1] in ('pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'bootmgr'):
@@ -584,6 +586,240 @@ def cmd_archive(a):
     return bool(bad)
 
 
+# ---------------------------------------------------------------- unfreed
+
+# A file deleted while a program still has it open moves to a hidden NTFS folder and is freed when the
+# program lets go. Sometimes that never happens: the space stays used and no normal listing shows why.
+# In that folder a file is named after its number (the first 16 digits).
+
+class FileId(ctypes.Structure):
+    _fields_ = [('size', wintypes.DWORD), ('type', wintypes.DWORD),
+                ('id', ctypes.c_ulonglong), ('pad', ctypes.c_ulonglong)]
+
+
+class Standard(ctypes.Structure):     # FILE_STANDARD_INFO
+    _fields_ = [('disk', ctypes.c_longlong), ('size', ctypes.c_longlong), ('links', wintypes.DWORD),
+                ('pending', ctypes.c_ubyte), ('folder', ctypes.c_ubyte)]
+
+
+def k32():
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    H, D, P, I, B = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int, wintypes.BOOL
+    for f, res, args in ((k.CreateFileW, H, [wintypes.LPCWSTR, D, D, P, D, D, H]),
+                         (k.OpenFileById, H, [H, P, D, D, P, D]),
+                         (k.GetFileInformationByHandleEx, B, [H, I, P, D]),
+                         (k.SetFileInformationByHandle, B, [H, I, P, D]),
+                         (k.DeviceIoControl, B, [H, D, P, D, P, D, ctypes.POINTER(D), P]),
+                         (k.CloseHandle, B, [H])):
+        f.restype, f.argtypes = res, args
+    return k
+
+
+def opened(h):
+    return h not in (None, wintypes.HANDLE(-1).value)
+
+
+def state(k, h):
+    s = Standard()
+    k.GetFileInformationByHandleEx(h, 1, ctypes.byref(s), ctypes.sizeof(s))
+    return s
+
+
+def unfreed_dir(drive):
+    return '\\\\?\\' + drive + '\\$Extend\\$Deleted'
+
+
+def volume(k, drive):
+    vol = k.CreateFileW('\\\\.\\' + drive, 0x80000000, 3, None, 3, 0, None)
+    if not opened(vol):
+        raise PermissionError
+    return vol
+
+
+def records(k, vol, code, ask, start=0, end=1 << 64):
+    """Read the file table or the change journal: (number, parent number, is folder, name in UTF-16)."""
+    buf, n = ctypes.create_string_buffer(MB), wintypes.DWORD()
+    while start < end:
+        q = ask(start)
+        if not k.DeviceIoControl(vol, code, q, len(q), buf, len(buf), ctypes.byref(n), None):
+            err = ctypes.get_last_error()
+            if err == 38:             # end of the table
+                return
+            raise OSError(0, 'cannot read the file system records', None, err)
+        raw, at = buf.raw[:n.value], 8
+        start = struct.unpack_from('<Q', raw)[0]
+        if len(raw) == at:
+            return
+        while at < len(raw):
+            size, _, _, number, parent = struct.unpack_from('<IHHQQ', raw, at)
+            attr, length, offset = struct.unpack_from('<IHH', raw, at + 52)
+            yield number, parent, attr & 0x10, raw[at + offset:at + offset + length]
+            at += size
+
+
+def hidden_names(k, drive):
+    """Names in the hidden folder, and every folder on the drive as {number: (parent number, name)}.
+    Windows does not list the hidden folder, not even for an administrator, so read the file table."""
+    names, folders, hidden, vol = [], {}, os.stat(unfreed_dir(drive)).st_ino, volume(k, drive)
+    try:                              # FSCTL_ENUM_USN_DATA
+        for number, parent, folder, name in records(
+                k, vol, 0x900B3, lambda at: struct.pack('<QqqHHI', at, 0, (1 << 63) - 1, 2, 2, 0)):
+            if parent == hidden:
+                names.append(name.decode('utf-16-le', 'replace'))
+            elif folder:
+                folders[number] = parent, name
+    finally:
+        k.CloseHandle(vol)
+    return names, folders
+
+
+def origins(k, drive, rows, folders):
+    """Add the path each file had before it was deleted, if the change journal still goes back that far."""
+    vol, info, n = volume(k, drive), ctypes.create_string_buffer(80), wintypes.DWORD()
+    want, was = {int(x['name'][:16], 16): x for x in rows}, {}
+    hidden, root = os.stat(unfreed_dir(drive)).st_ino, os.stat(drive + '\\').st_ino
+    try:
+        if not k.DeviceIoControl(vol, 0x900F4, None, 0, info, 80, ctypes.byref(n), None):
+            return                    # no journal on this drive
+        journal, first, end = struct.unpack_from('<QQQ', info)
+        for number, parent, folder, name in records(         # FSCTL_READ_USN_JOURNAL
+                k, vol, 0x900BB, lambda at: struct.pack('<QIIQQQHHI', at, 0xFFFFFFFF, 0, 0, 0, journal, 2, 2, 0),
+                first, end):
+            if parent != hidden and (number in want or folder and number not in folders):
+                was[number] = parent, name
+    finally:
+        k.CloseHandle(vol)
+    for number, x in want.items():
+        if number not in was:
+            continue
+        parts, at = [], number
+        while at != root and len(parts) < 60 and (at in was or at in folders):
+            at, name = was.get(at) or folders[at]
+            parts.append(name.decode('utf-16-le', 'replace'))
+        x['was'] = '\\'.join([drive if at == root else '...'] + parts[::-1])
+
+
+def kind(head):
+    for mark, text in ((b'PACK', 'git data'), (b'SQLite', 'database'), (b'MZ', 'program'),
+                       (b'PK\x03\x04', 'zip or app package'), (b'vhdxfile', 'virtual disk'),
+                       (b'\x28\xb5\x2f\xfd', 'zst archive'), (b'\x1f\x8b', 'gzip archive'),
+                       (b'7z\xbc\xaf', '7z archive')):
+        if head.startswith(mark):
+            return text
+    return 'video' if head[4:8] == b'ftyp' else 'unknown'
+
+
+def find_unfreed(k, drive, least):
+    """Deleted files that still exist on disk, biggest first, and how many could not be checked.
+    Read only: opens each file by its number and reads 16 bytes."""
+    import msvcrt
+    names, folders = hidden_names(k, drive)
+    out, closed, vol = [], 0, k.CreateFileW(drive + '\\', 0, 7, None, 3, 0x02000000, None)
+    try:
+        for name in names:
+            if not re.fullmatch('[0-9A-F]{24}', name):
+                continue
+            fid = FileId(24, 0, int(name[:16], 16), 0)
+            h = k.OpenFileById(vol, ctypes.byref(fid), 0x81, 7, None, 0x02000000)
+            if not opened(h):         # anything but "access denied" means it was freed a moment ago
+                closed += ctypes.get_last_error() == 5
+                continue
+            fd = msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY)
+            try:
+                s = state(k, h)
+                if not s.folder and s.disk >= least:
+                    st = os.fstat(fd)
+                    out.append(dict(name=name, size=s.disk, made=getattr(st, 'st_birthtime', st.st_ctime),
+                                    kind=kind(os.read(fd, 16)), ready=s.links == 1 and not s.pending))
+            except OSError:
+                closed += 1
+            finally:
+                os.close(fd)
+    finally:
+        k.CloseHandle(vol)
+    if out:
+        origins(k, drive, out, folders)
+    return sorted(out, key=lambda x: -x['size']), closed
+
+
+def release(k, drive, x):
+    """Free one leftover. Returns the reason if it was left alone."""
+    path = unfreed_dir(drive) + '\\' + x['name']
+    try:
+        if os.stat(path).st_ino != int(x['name'][:16], 16):
+            return 'its number does not match its name'
+    except OSError as err:
+        return err.strerror or str(err)
+    h = k.CreateFileW(path, 0x10080, 7, None, 3, 0x02200000, None)      # may delete; never follows a link
+    if not opened(h):
+        return f'Windows error {ctypes.get_last_error()}'
+    try:
+        s = state(k, h)
+        if (s.disk, s.links, s.pending, s.folder) != (x['size'], 1, 0, 0):
+            return 'it changed since it was listed'
+        how = wintypes.DWORD(0x13)    # delete, at once, also when read only
+        if not k.SetFileInformationByHandle(h, 21, ctypes.byref(how), 4):
+            return f'Windows error {ctypes.get_last_error()}'
+    finally:
+        k.CloseHandle(h)
+
+
+def cmd_unfreed(a):
+    drive = a.drive.rstrip('\\').upper()
+    if not re.fullmatch('[A-Z]:', drive):
+        die('give one drive, for example C:')
+    k = k32()
+    try:
+        rows, closed = find_unfreed(k, drive, a.min_mb * MB)
+    except FileNotFoundError:
+        print(f'{drive} has no hidden folder for deleted files, so nothing to free')
+        return False
+    except PermissionError:
+        die('only an administrator can look for these files. Tell the person, then run this as administrator')
+    except OSError as err:
+        die(f'{drive} {err.strerror}: Windows error {err.winerror}')
+    ready, busy = [x for x in rows if x['ready']], [x for x in rows if not x['ready']]
+    code = hashlib.sha256('\n'.join(sorted(f"{x['name']} {x['size']}" for x in ready)).encode()).hexdigest()[:10]
+    if not a.confirm:
+        def gb(items):
+            return f"{len(items)} files, {sum(x['size'] for x in items)/GB:.2f} GB"
+        print(f'{drive} deleted files of {a.min_mb} MB or more that still take up space: {gb(rows)}')
+        for x in rows[:60]:
+            print(f"{x['size']/MB:8.0f} MB  created {time.strftime('%Y-%m-%d %H:%M', time.localtime(x['made']))}  "
+                  f"{'ready' if x['ready'] else 'busy '}  {x['kind']}  {x['name']}")
+            if 'was' in x:
+                print(f"{'':13}was {x['was']}")
+        if len(rows) > 60:
+            print(f'... and {len(rows) - 60} smaller ones')
+        if closed:
+            print(f'{closed} more could not be opened, so their size is unknown')
+        if busy:
+            print(f'busy: {gb(busy)}. A running program may still use them, so they are never touched. '
+                  'If this is large, choose Restart (not Shut down) and look again.')
+        if ready:
+            print(f'ready: {gb(ready)}. Left from before the last full start, so the program that deleted them is '
+                  f'long gone. This cannot be undone. After the person agrees, add --confirm {code}')
+        return False
+    if not ready or a.confirm != code:
+        die('the list is not the one the person saw. List again and ask again')
+    start, done, bad = free(drive), 0, 0
+    for x in ready:
+        why = release(k, drive, x)
+        if why:
+            print(f"FAIL {x['name']}: {why}")
+            bad += 1
+            continue
+        done += 1
+        if done == 1:                 # the biggest one goes first and shows whether this works at all
+            time.sleep(1)
+            if free(drive) - start < x['size'] / 2:
+                print('stopped after one file: it is gone, but the free space did not grow by its size')
+                bad += 1
+                break
+    print(f'{drive} free {start/GB:.2f} -> {free(drive)/GB:.2f} GB\nfreed {done} files, failed {bad}')
+    return bool(bad)
+
+
 def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding='utf-8', errors='replace')
@@ -612,6 +848,10 @@ def main():
     s = sub.add_parser('restore', help='put staged items back')
     s.add_argument('report')
     s.add_argument('--id', action='append', help='only this item; repeatable')
+    s = sub.add_parser('unfreed', help='find deleted files that still take up space (administrator; read only)')
+    s.add_argument('drive', help='for example C:')
+    s.add_argument('--min-mb', type=int, default=10)
+    s.add_argument('--confirm', default='', help='free the listed files; the listing prints the code')
     s = sub.add_parser('purge', help='permanently delete staged items')
     s.add_argument('report')
     s.add_argument('--confirm', default='')

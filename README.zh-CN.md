@@ -23,6 +23,10 @@
 
 归档的项目会先复制到另一个盘，逐个文件校验，全部一致才删掉原件。
 
+## C 盘反复变满
+
+有时文件删掉了，Windows 却没有真正释放。它留在隐藏目录 `C:\$Extend\$Deleted` 里继续占空间，普通扫描看不到。有一台电脑上，35 个这样的文件占了 14 GB。这个 skill 能把它们列出来，近期的还能查出是谁留下的，你同意后再释放。
+
 ## 安装
 
 需要 Windows 和 Python 3.9 以上，不用装别的包。[ffmpeg](https://ffmpeg.org/) 可选，装了网页里会有截图。
@@ -51,6 +55,7 @@ git clone https://github.com/jedliuai/Jed-agent-PCcleaner-skill "$HOME\.codex\sk
 - 网页做好之后又有改动的项目会自动跳过。
 - 盘根目录、Windows 文件夹、凭证文件夹、整个用户文件夹（如「下载」）会被拒绝。
 - 不跟随链接，也不会把只在云端的文件下载下来。
+- 查找没释放的残留需要管理员权限。你同意之前只列出、不删除，可能还有程序在用的一律不碰。
 - 网页离线可用，本身不能删除任何文件。里面有你的真实路径和截图，不要发给别人。
 
 AI 的说明可能有错，请自己看一遍，用一段时间电脑再永久删除。暂存期间文件仍然占空间，永久删除后才会释放。
@@ -61,6 +66,7 @@ AI 的说明可能有错，请自己看一遍，用一段时间电脑再永久�
 
 ```powershell
 python scripts/pccleaner.py scan C: D: --out scan.json
+python scripts/pccleaner.py unfreed C:    # 在管理员终端里运行
 ```
 
 运行测试：`python -m unittest discover tests`

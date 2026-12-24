@@ -9,3 +9,4 @@ scan*.json
 plan*.json
 report*/
 selection*.txt
+unfreed*.txt
